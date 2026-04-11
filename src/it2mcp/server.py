@@ -7,13 +7,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import signal
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
 import iterm2
 from mcp.server.fastmcp import FastMCP
 
+from .gate import gate_command
 from .security import (
     Tier,
     assert_permission,
@@ -21,6 +24,7 @@ from .security import (
     check_session_allowed,
     check_sessions_allowed,
     is_session_enabled,
+    redact_output,
 )
 
 T = TypeVar("T")
@@ -158,12 +162,11 @@ async def _session_info(session: iterm2.Session) -> dict[str, Any]:
 async def session_list() -> str:
     """List all iTerm2 sessions with their IDs, names, titles, sizes, TTYs, and mcp_enabled status.
 
-    Shows all sessions regardless of mcp_enabled status so you can see which
-    sessions need to be tagged. Only mcp_enabled sessions can be targeted by
-    other tools.
+    Shows all sessions regardless of mcp_enabled status. Only mcp_enabled
+    sessions can be targeted by other tools.
 
-    To enable a session for MCP access, run in that session's terminal:
-        it2 session set-var user.mcp_enabled true
+    Sessions are enabled automatically when created via tab_new or window_new
+    (which always use the 'MCP Sandboxed' profile).
     """
     assert_permission("session_list")
 
@@ -204,6 +207,7 @@ async def session_send(text: str, session_id: str | None = None, all_sessions: b
         return result
 
     assert_permission("session_send")
+    await gate_command(text)
     return await _run(_impl)
 
 
@@ -227,6 +231,7 @@ async def session_run(command: str, session_id: str | None = None, all_sessions:
         return result
 
     assert_permission("session_run")
+    await gate_command(command)
     return await _run(_impl)
 
 
@@ -247,11 +252,212 @@ async def session_read(session_id: str | None = None, lines: int | None = None) 
         text_lines = [contents.line(i).string for i in range(contents.number_of_lines)]
         if lines is not None:
             text_lines = text_lines[-lines:] if lines < len(text_lines) else text_lines
-        result = "\n".join(text_lines)
+        result = redact_output("\n".join(text_lines))
         audit_log("session_read", {"session_id": session_id, "lines": lines})
         return result
 
     assert_permission("session_read")
+    return await _run(_impl)
+
+
+# ---------------------------------------------------------------------------
+# Session status detection (pure functions for testability)
+# ---------------------------------------------------------------------------
+
+# Common shell names for detecting idle state
+_SHELL_NAMES = frozenset({
+    "sh", "bash", "zsh", "fish", "tcsh", "csh", "ksh", "dash", "ash",
+    "-bash", "-zsh", "-fish", "-sh",  # Login shells often have leading dash
+})
+
+
+def parse_pid(pid_str: str) -> int | None:
+    """Parse a PID string to int, returning None if empty or invalid."""
+    if not pid_str:
+        return None
+    try:
+        return int(pid_str)
+    except ValueError:
+        return None
+
+
+def is_at_shell_prompt(job_name: str, job_pid: int | None, shell_pid: int | None) -> bool:
+    """Determine if the session is at a shell prompt (idle).
+
+    Returns True if:
+    - The job name (after extracting basename and stripping leading dash) is a known shell
+    - OR job_pid equals shell_pid (same process = shell is the foreground job)
+
+    Returns False otherwise (a command is running).
+    """
+    if job_name:
+        job_base = os.path.basename(job_name)
+        if job_base.lstrip("-") in _SHELL_NAMES:
+            return True
+    if job_pid is not None and shell_pid is not None and job_pid == shell_pid:
+        return True
+    return False
+
+
+def build_session_status(
+    job_name: str,
+    job_pid: int | None,
+    shell_pid: int | None,
+    tty: str,
+    command_line: str,
+) -> dict:
+    """Build the session status result dict."""
+    return {
+        "job_name": job_name,
+        "job_pid": job_pid,
+        "shell_pid": shell_pid,
+        "tty": tty,
+        "command_line": command_line,
+        "is_at_shell_prompt": is_at_shell_prompt(job_name, job_pid, shell_pid),
+    }
+
+
+class InterruptAction:
+    """Result of determining what interrupt action to take."""
+
+    __slots__ = ("action", "job_pid", "message")
+
+    # Action types
+    ETX_FALLBACK = "etx_fallback"
+    NO_OP = "no_op"
+    SIGINT = "sigint"
+
+    def __init__(self, action: str, job_pid: int | None = None, message: str = "") -> None:
+        self.action = action
+        self.job_pid = job_pid
+        self.message = message
+
+
+def determine_interrupt_action(
+    job_pid: int | None,
+    shell_pid: int | None,
+    session_id: str,
+) -> InterruptAction:
+    """Determine what action to take for session_interrupt.
+
+    Returns an InterruptAction with the action type and relevant info.
+    """
+    if job_pid is None:
+        return InterruptAction(
+            InterruptAction.ETX_FALLBACK,
+            message=f"Sent Ctrl+C to session {session_id} (no job PID available, used ETX fallback)",
+        )
+
+    if job_pid == shell_pid:
+        return InterruptAction(
+            InterruptAction.NO_OP,
+            job_pid=job_pid,
+            message=f"Session {session_id} is already at shell prompt (no foreground job to interrupt)",
+        )
+
+    return InterruptAction(
+        InterruptAction.SIGINT,
+        job_pid=job_pid,
+        message=f"Sent SIGINT to process {job_pid} in session {session_id}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Session status and interrupt MCP tools
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+async def session_status(session_id: str | None = None) -> str:
+    """Get the busy/idle status of an iTerm2 session.
+
+    Returns information about the session's current foreground job,
+    allowing callers to determine if the shell is idle at a prompt
+    or running a command.
+
+    Args:
+        session_id: Target session ID. Omit for the active session.
+
+    Returns:
+        JSON with job_name, job_pid, shell_pid, tty, and is_at_shell_prompt.
+        is_at_shell_prompt is true when the foreground job appears to be
+        the shell itself (idle), false when a command is running.
+    """
+
+    async def _impl(connection: iterm2.Connection, app: iterm2.App) -> str:
+        sessions = _resolve_sessions(app, session_id)
+        await check_sessions_allowed(sessions)
+        session = sessions[0]
+
+        job_name = await session.async_get_variable("jobName") or ""
+        job_pid_str = await session.async_get_variable("jobPid") or ""
+        shell_pid_str = await session.async_get_variable("pid") or ""
+        tty = await session.async_get_variable("session.tty") or ""
+        command_line = await session.async_get_variable("commandLine") or ""
+
+        job_pid = parse_pid(job_pid_str)
+        shell_pid = parse_pid(shell_pid_str)
+        status = build_session_status(job_name, job_pid, shell_pid, tty, command_line)
+
+        result = json.dumps(status, indent=2)
+        audit_log("session_status", {"session_id": session_id})
+        return result
+
+    assert_permission("session_status")
+    return await _run(_impl)
+
+
+@mcp.tool()
+async def session_interrupt(session_id: str | None = None) -> str:
+    """Send SIGINT (Ctrl+C) to interrupt the foreground process in a session.
+
+    This is more reliable than sending the ETX character (\\u0003) via
+    session_send, as it directly signals the foreground process group.
+
+    Args:
+        session_id: Target session ID. Omit for the active session.
+
+    Returns:
+        Status message indicating whether the interrupt was sent.
+    """
+
+    async def _impl(connection: iterm2.Connection, app: iterm2.App) -> str:
+        sessions = _resolve_sessions(app, session_id)
+        await check_sessions_allowed(sessions)
+        session = sessions[0]
+        sid = session.session_id
+
+        job_pid_str = await session.async_get_variable("jobPid") or ""
+        shell_pid_str = await session.async_get_variable("pid") or ""
+
+        job_pid = parse_pid(job_pid_str)
+        shell_pid = parse_pid(shell_pid_str)
+
+        action = determine_interrupt_action(job_pid, shell_pid, sid)
+
+        if action.action == InterruptAction.ETX_FALLBACK:
+            await session.async_send_text("\x03")
+            audit_log("session_interrupt", {"session_id": sid, "method": "etx_fallback"}, result=action.message)
+            return action.message
+
+        if action.action == InterruptAction.NO_OP:
+            audit_log("session_interrupt", {"session_id": sid, "method": "no_op"}, result=action.message)
+            return action.message
+
+        try:
+            os.kill(action.job_pid, signal.SIGINT)
+            audit_log("session_interrupt", {"session_id": sid, "job_pid": action.job_pid, "method": "sigint"}, result=action.message)
+            return action.message
+        except ProcessLookupError:
+            result = f"Process {action.job_pid} already terminated in session {sid}"
+            audit_log("session_interrupt", {"session_id": sid, "job_pid": action.job_pid, "method": "already_dead"}, result=result)
+            return result
+        except PermissionError:
+            await session.async_send_text("\x03")
+            result = f"Cannot signal process {action.job_pid} (permission denied), sent ETX to session {sid}"
+            audit_log("session_interrupt", {"session_id": sid, "job_pid": action.job_pid, "method": "etx_permission_fallback"}, result=result)
+            return result
+
+    assert_permission("session_interrupt")
     return await _run(_impl)
 
 
@@ -415,29 +621,6 @@ async def session_get_variable(variable: str, session_id: str | None = None) -> 
     return await _run(_impl)
 
 
-@mcp.tool()
-async def session_set_variable(variable: str, value: str, session_id: str | None = None) -> str:
-    """Set the value of an iTerm2 session variable.
-
-    Args:
-        variable: The variable name.
-        value: The value to set.
-        session_id: Target session ID. Omit for the active session.
-    """
-
-    async def _impl(connection: iterm2.Connection, app: iterm2.App) -> str:
-        sessions = _resolve_sessions(app, session_id)
-        await check_sessions_allowed(sessions)
-        target = sessions[0]
-        await target.async_set_variable(variable, value)
-        result = f"Set {variable} = {value}"
-        audit_log("session_set_variable", {"variable": variable, "value": value, "session_id": session_id}, result=result)
-        return result
-
-    assert_permission("session_set_variable")
-    return await _run(_impl)
-
-
 # ═══════════════════════════════════════════════════════════════════════════
 # WINDOW TOOLS
 # ═══════════════════════════════════════════════════════════════════════════
@@ -465,22 +648,25 @@ async def window_list() -> str:
 
 
 @mcp.tool()
-async def window_new(profile: str | None = None, command: str | None = None) -> str:
-    """Create a new iTerm2 window.
+async def window_new(command: str | None = None) -> str:
+    """Create a new iTerm2 window with the 'MCP Sandboxed' profile.
+
+    The session is automatically MCP-enabled on startup.
 
     Args:
-        profile: Profile name to use. Omit for the default profile.
         command: Command to run in the new window.
     """
 
     async def _impl(connection: iterm2.Connection, app: iterm2.App) -> str:
         window = await iterm2.Window.async_create(
-            connection, profile=profile, command=command  # type: ignore[arg-type]
+            connection, profile="MCP Sandboxed", command=command  # type: ignore[arg-type]
         )
         if window:
             return json.dumps({"window_id": window.window_id})
         raise RuntimeError("Failed to create window")
 
+    if command:
+        await gate_command(command)
     return await _run(_impl)
 
 
@@ -665,21 +851,21 @@ async def tab_list(window_id: str | None = None) -> str:
 
 @mcp.tool()
 async def tab_new(
-    profile: str | None = None,
     window_id: str | None = None,
     command: str | None = None,
 ) -> str:
-    """Create a new tab in an iTerm2 window.
+    """Create a new tab in an iTerm2 window with the 'MCP Sandboxed' profile.
+
+    The session is automatically MCP-enabled on startup.
 
     Args:
-        profile: Profile name for the new tab.
         window_id: Window ID to create the tab in. Omit for the current window.
         command: Command to run in the new tab.
     """
 
     async def _impl(connection: iterm2.Connection, app: iterm2.App) -> str:
         window = _find_window(app, window_id)
-        tab = await window.async_create_tab(profile=profile)
+        tab = await window.async_create_tab(profile="MCP Sandboxed")
         if tab:
             if command:
                 session = tab.current_session
@@ -688,6 +874,8 @@ async def tab_new(
             return json.dumps({"tab_id": tab.tab_id})
         raise RuntimeError("Failed to create tab")
 
+    if command:
+        await gate_command(command)
     return await _run(_impl)
 
 
@@ -997,8 +1185,6 @@ async def profile_apply(name: str, session_id: str | None = None) -> str:
 # BATCH TOOL
 # ═══════════════════════════════════════════════════════════════════════════
 
-# Maps operation names to the async functions that implement them, plus their
-# parameter specs so the batch executor can route correctly.
 _BATCH_OPS: dict[str, Callable[..., Awaitable[str]]] = {}
 
 
@@ -1006,58 +1192,12 @@ def _register_batch_op(name: str, func: Callable[..., Awaitable[Any]]) -> None:
     _BATCH_OPS[name] = func
 
 
-async def _batch_run_impl(
-    connection: iterm2.Connection,
-    app: iterm2.App,
-    operations: list[dict[str, Any]],
-) -> str:
-    """Execute a sequence of operations within a single iTerm2 connection."""
-    results: list[dict[str, Any]] = []
-
-    for i, op in enumerate(operations):
-        op_type = op.get("op")
-        if not op_type:
-            results.append({"index": i, "error": "missing 'op' field"})
-            continue
-
-        # Sleep is a special built-in operation
-        if op_type == "sleep":
-            duration = op.get("seconds", op.get("ms", 0))
-            if "ms" in op and "seconds" not in op:
-                duration = op["ms"] / 1000.0
-            await asyncio.sleep(float(duration))
-            results.append({"index": i, "op": "sleep", "result": f"slept {duration}s"})
-            continue
-
-        # Look up the operation handler
-        handler = _BATCH_HANDLERS.get(op_type)
-        if not handler:
-            results.append({"index": i, "op": op_type, "error": f"unknown operation '{op_type}'"})
-            continue
-
-        # Extract params (everything except "op")
-        params = {k: v for k, v in op.items() if k != "op"}
-
-        try:
-            result = await handler(connection=connection, app=app, **params)
-            results.append({"index": i, "op": op_type, "result": result})
-        except Exception as e:
-            results.append({"index": i, "op": op_type, "error": str(e)})
-            # Check if the caller wants to stop on error
-            if op.get("stop_on_error", False):
-                results.append({"index": i + 1, "error": "batch aborted due to stop_on_error"})
-                break
-
-    return json.dumps(results, indent=2)
-
-
-# --- Batch handler implementations (take connection+app directly) ---
-
 async def _b_session_send(
     connection: iterm2.Connection, app: iterm2.App,
     text: str, session_id: str | None = None, all_sessions: bool = False, **_: Any,
 ) -> str:
     assert_permission("session_send")
+    await gate_command(text)
     sessions = _resolve_sessions(app, session_id, all_sessions)
     await check_sessions_allowed(sessions)
     for s in sessions:
@@ -1070,6 +1210,7 @@ async def _b_session_run(
     command: str, session_id: str | None = None, all_sessions: bool = False, **_: Any,
 ) -> str:
     assert_permission("session_run")
+    await gate_command(command)
     sessions = _resolve_sessions(app, session_id, all_sessions)
     await check_sessions_allowed(sessions)
     for s in sessions:
@@ -1089,7 +1230,64 @@ async def _b_session_read(
     text_lines = [contents.line(i).string for i in range(contents.number_of_lines)]
     if lines is not None:
         text_lines = text_lines[-lines:] if lines < len(text_lines) else text_lines
-    return "\n".join(text_lines)
+    return redact_output("\n".join(text_lines))
+
+
+async def _b_session_status(
+    connection: iterm2.Connection, app: iterm2.App,
+    session_id: str | None = None, **_: Any,
+) -> str:
+    assert_permission("session_status")
+    sessions = _resolve_sessions(app, session_id)
+    await check_sessions_allowed(sessions)
+    session = sessions[0]
+
+    job_name = await session.async_get_variable("jobName") or ""
+    job_pid_str = await session.async_get_variable("jobPid") or ""
+    shell_pid_str = await session.async_get_variable("pid") or ""
+    tty = await session.async_get_variable("session.tty") or ""
+    command_line = await session.async_get_variable("commandLine") or ""
+
+    job_pid = parse_pid(job_pid_str)
+    shell_pid = parse_pid(shell_pid_str)
+    status = build_session_status(job_name, job_pid, shell_pid, tty, command_line)
+
+    return json.dumps(status, indent=2)
+
+
+async def _b_session_interrupt(
+    connection: iterm2.Connection, app: iterm2.App,
+    session_id: str | None = None, **_: Any,
+) -> str:
+    assert_permission("session_interrupt")
+    sessions = _resolve_sessions(app, session_id)
+    await check_sessions_allowed(sessions)
+    session = sessions[0]
+    sid = session.session_id
+
+    job_pid_str = await session.async_get_variable("jobPid") or ""
+    shell_pid_str = await session.async_get_variable("pid") or ""
+
+    job_pid = parse_pid(job_pid_str)
+    shell_pid = parse_pid(shell_pid_str)
+
+    action = determine_interrupt_action(job_pid, shell_pid, sid)
+
+    if action.action == InterruptAction.ETX_FALLBACK:
+        await session.async_send_text("\x03")
+        return action.message
+
+    if action.action == InterruptAction.NO_OP:
+        return action.message
+
+    try:
+        os.kill(action.job_pid, signal.SIGINT)
+        return action.message
+    except ProcessLookupError:
+        return f"Process {action.job_pid} already terminated in session {sid}"
+    except PermissionError:
+        await session.async_send_text("\x03")
+        return f"Cannot signal process {action.job_pid}, sent ETX to session {sid}"
 
 
 async def _b_session_split(
@@ -1170,10 +1368,12 @@ async def _b_session_list(
 
 async def _b_window_new(
     connection: iterm2.Connection, app: iterm2.App,
-    profile: str | None = None, command: str | None = None, **_: Any,
+    command: str | None = None, **_: Any,
 ) -> str:
+    if command:
+        await gate_command(command)
     window = await iterm2.Window.async_create(
-        connection, profile=profile, command=command  # type: ignore[arg-type]
+        connection, profile="MCP Sandboxed", command=command  # type: ignore[arg-type]
     )
     if window:
         return json.dumps({"window_id": window.window_id})
@@ -1201,11 +1401,13 @@ async def _b_window_focus(
 
 async def _b_tab_new(
     connection: iterm2.Connection, app: iterm2.App,
-    profile: str | None = None, window_id: str | None = None,
+    window_id: str | None = None,
     command: str | None = None, **_: Any,
 ) -> str:
+    if command:
+        await gate_command(command)
     window = _find_window(app, window_id)
-    tab = await window.async_create_tab(profile=profile)
+    tab = await window.async_create_tab(profile="MCP Sandboxed")
     if tab:
         if command:
             session = tab.current_session
@@ -1304,7 +1506,6 @@ async def _b_send_keystrokes(
     assert_permission("send_keystrokes")
     sessions = _resolve_sessions(app, session_id)
     await check_sessions_allowed(sessions)
-    # Decode common escape sequences
     decoded = keys.encode("utf-8").decode("unicode_escape")
     for s in sessions:
         await s.async_send_text(decoded)
@@ -1322,17 +1523,6 @@ async def _b_session_get_variable(
     if value is not None:
         return str(value)
     return f"Variable '{variable}' not set"
-
-
-async def _b_session_set_variable(
-    connection: iterm2.Connection, app: iterm2.App,
-    variable: str, value: str, session_id: str | None = None, **_: Any,
-) -> str:
-    assert_permission("session_set_variable")
-    sessions = _resolve_sessions(app, session_id)
-    await check_sessions_allowed(sessions)
-    await sessions[0].async_set_variable(variable, value)
-    return f"Set {variable} = {value}"
 
 
 async def _b_session_restart(
@@ -1370,6 +1560,8 @@ _BATCH_HANDLERS: dict[str, Callable[..., Awaitable[str]]] = {
     "session_send": _b_session_send,
     "session_run": _b_session_run,
     "session_read": _b_session_read,
+    "session_status": _b_session_status,
+    "session_interrupt": _b_session_interrupt,
     "session_split": _b_session_split,
     "session_close": _b_session_close,
     "session_focus": _b_session_focus,
@@ -1389,7 +1581,6 @@ _BATCH_HANDLERS: dict[str, Callable[..., Awaitable[str]]] = {
     "broadcast_off": _b_broadcast_off,
     "send_keystrokes": _b_send_keystrokes,
     "session_get_variable": _b_session_get_variable,
-    "session_set_variable": _b_session_set_variable,
     "session_restart": _b_session_restart,
     "profile_apply": _b_profile_apply,
 }
@@ -1404,12 +1595,13 @@ async def batch(operations: list[dict[str, Any]], stop_on_error: bool = False) -
 
     Args:
         operations: List of operation dicts. Each must have an "op" field.
-            Available ops: session_send, session_run, session_read, session_split,
-            session_close, session_focus, session_clear, session_set_name,
-            session_list, session_get_variable, session_set_variable,
-            session_restart, window_new, window_close, window_focus, tab_new,
-            tab_close, tab_select, tab_next, tab_prev, app_activate,
-            broadcast_on, broadcast_off, send_keystrokes, profile_apply, sleep.
+            Available ops: session_send, session_run, session_read, session_status,
+            session_interrupt, session_split, session_close, session_focus,
+            session_clear, session_set_name, session_list, session_get_variable,
+            session_restart, window_new, window_close,
+            window_focus, tab_new, tab_close, tab_select, tab_next, tab_prev,
+            app_activate, broadcast_on, broadcast_off, send_keystrokes,
+            profile_apply, sleep.
 
             Sleep op: {"op": "sleep", "seconds": 0.5} or {"op": "sleep", "ms": 500}
 

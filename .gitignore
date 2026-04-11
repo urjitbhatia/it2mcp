@@ -4,3 +4,8 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+.coverage
+htmlcov/
+CLAUDE.md
+.idea/
+config/config.yaml
